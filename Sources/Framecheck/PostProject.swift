@@ -5,8 +5,10 @@ import UniformTypeIdentifiers
 
 /// One photo in the post: a downsampled preview for the UI plus where to reload it from for export.
 struct Photo: Identifiable {
-    let id = UUID()
+    let id: UUID
     let name: String
+    /// File name of the copy kept in the project store.
+    let file: String
     let source: PhotoSource
     let preview: CGImage
     /// Full-resolution, upright size in pixels.
@@ -24,39 +26,113 @@ struct Photo: Identifiable {
 }
 
 /// The post being planned: its photos in carousel order, the shared aspect ratio and the caption.
+/// Saved automatically, so it comes back after quitting or updating the app.
 @MainActor @Observable
 final class PostProject {
-    var photos: [Photo] = []
-    var selection: Photo.ID?
+    var photos: [Photo] = [] { didSet { scheduleSave() } }
+    var selection: Photo.ID? { didSet { scheduleSave() } }
     /// Instagram uses one aspect ratio for every photo in a carousel, so it's set per post.
-    var aspect: AspectPreset = .portrait {
-        didSet { UserDefaults.standard.set(aspect.rawValue, forKey: "aspect") }
-    }
+    var aspect: AspectPreset = .portrait { didSet { scheduleSave() } }
+    var caption: String = "" { didSet { scheduleSave() } }
     var username: String = "your_username" {
         didSet { UserDefaults.standard.set(username, forKey: "username") }
     }
-    var caption: String = ""
     var isImporting = false
     var isExporting = false
     var alertMessage: String?
 
+    @ObservationIgnored private let store = ProjectStore.standard()
+    /// True until the saved project has loaded, so an empty start doesn't overwrite it.
+    @ObservationIgnored private var isRestoring = true
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+
     init() {
-        let defaults = UserDefaults.standard
-        if let raw = defaults.string(forKey: "aspect"), let saved = AspectPreset(rawValue: raw) { aspect = saved }
-        if let saved = defaults.string(forKey: "username"), !saved.isEmpty { username = saved }
+        if let saved = UserDefaults.standard.string(forKey: "username"), !saved.isEmpty { username = saved }
+        restore()
     }
 
     var selectedIndex: Int? { photos.firstIndex { $0.id == selection } }
+
+    // MARK: Saving
+
+    private func restore() {
+        guard let snapshot = store.load() else {
+            isRestoring = false
+            return
+        }
+        aspect = snapshot.aspect
+        caption = snapshot.caption
+        // Clear out copies left by a crash mid-import, before any new import starts copying.
+        store.removeFiles(notIn: Set(snapshot.items.map(\.file)))
+        guard !snapshot.items.isEmpty else {
+            isRestoring = false
+            return
+        }
+        isImporting = true
+        let store = store
+        Task {
+            let restored = await Task.detached(priority: .userInitiated) {
+                snapshot.items.compactMap { item -> Photo? in
+                    let source = PhotoSource.file(store.url(forFile: item.file))
+                    guard let preview = ImageLoader.load(source, maxPixelSize: ImageLoader.previewMaxPixelSize) else { return nil }
+                    let size = ImageLoader.orientedPixelSize(source) ?? CGSize(width: preview.width, height: preview.height)
+                    return Photo(id: item.id, name: item.name, file: item.file, source: source, preview: preview, pixelSize: size, crop: item.crop)
+                }
+            }.value
+            // Photos opened while restoring (e.g. from the command line) go after the saved ones.
+            photos = restored + photos
+            if selection == nil || !photos.contains(where: { $0.id == selection }) {
+                selection = photos.first { $0.id == snapshot.selection }?.id ?? photos.first?.id
+            }
+            isImporting = false
+            isRestoring = false
+            saveNow()
+        }
+    }
+
+    private func scheduleSave() {
+        guard !isRestoring else { return }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.saveNow()
+        }
+    }
+
+    /// Writes the project to disk right away (also called when the app quits).
+    func saveNow() {
+        guard !isRestoring else { return }
+        saveTask?.cancel()
+        let snapshot = ProjectSnapshot(
+            items: photos.map { .init(id: $0.id, name: $0.name, file: $0.file, crop: $0.crop) },
+            aspect: aspect,
+            caption: caption,
+            selection: selection
+        )
+        do {
+            try store.save(snapshot)
+        } catch {
+            alertMessage = "Couldn't save your post: \(error.localizedDescription)"
+        }
+    }
 
     // MARK: Editing
 
     func remove(_ ids: Set<Photo.ID>) {
         guard !ids.isEmpty else { return }
         let oldIndex = selectedIndex ?? 0
+        let removed = photos.filter { ids.contains($0.id) }
         photos.removeAll { ids.contains($0.id) }
         if let selection, ids.contains(selection) {
             self.selection = photos.isEmpty ? nil : photos[min(oldIndex, photos.count - 1)].id
         }
+        saveNow()
+        removed.forEach { store.removeFile($0.file) }
+    }
+
+    func removeAll() {
+        remove(Set(photos.map(\.id)))
     }
 
     func move(from offsets: IndexSet, to destination: Int) {
@@ -114,11 +190,12 @@ final class PostProject {
     private func importSources(_ sources: [(PhotoSource, String)]) {
         guard !sources.isEmpty else { return }
         isImporting = true
+        let store = store
         Task {
             let loaded = await Task.detached(priority: .userInitiated) {
                 await withTaskGroup(of: (Int, Photo?).self) { group in
                     for (index, (source, name)) in sources.enumerated() {
-                        group.addTask { (index, Self.makePhoto(source, name: name)) }
+                        group.addTask { (index, Self.makePhoto(source, name: name, store: store)) }
                     }
                     var results: [(Int, Photo?)] = []
                     for await result in group { results.append(result) }
@@ -130,7 +207,7 @@ final class PostProject {
             let failed = loaded.count - photos.count
             self.photos += photos
             if selection == nil { selection = photos.first?.id }
-            isImporting = false
+            if !isRestoring { isImporting = false }
             if failed > 0 {
                 alertMessage = failed == 1 ? "One file couldn't be opened as a photo." : "\(failed) files couldn't be opened as photos."
             }
@@ -140,10 +217,26 @@ final class PostProject {
         }
     }
 
-    nonisolated private static func makePhoto(_ source: PhotoSource, name: String) -> Photo? {
-        guard let preview = ImageLoader.load(source, maxPixelSize: ImageLoader.previewMaxPixelSize) else { return nil }
-        let size = ImageLoader.orientedPixelSize(source) ?? CGSize(width: preview.width, height: preview.height)
-        return Photo(name: name, source: source, preview: preview, pixelSize: size)
+    /// Checks the source is a readable image, copies it into the store and loads its preview.
+    nonisolated private static func makePhoto(_ source: PhotoSource, name: String, store: ProjectStore) -> Photo? {
+        guard ImageLoader.orientedPixelSize(source) != nil else { return nil }
+        let id = UUID()
+        let file: String
+        do {
+            switch source {
+            case .file(let url): file = try store.importFile(url, id: id)
+            case .data(let data): file = try store.importData(data, id: id)
+            }
+        } catch {
+            return nil
+        }
+        let stored = PhotoSource.file(store.url(forFile: file))
+        guard let preview = ImageLoader.load(stored, maxPixelSize: ImageLoader.previewMaxPixelSize) else {
+            store.removeFile(file)
+            return nil
+        }
+        let size = ImageLoader.orientedPixelSize(stored) ?? CGSize(width: preview.width, height: preview.height)
+        return Photo(id: id, name: name, file: file, source: stored, preview: preview, pixelSize: size)
     }
 
     /// Replaces any folders with the images inside them, sorted by name.

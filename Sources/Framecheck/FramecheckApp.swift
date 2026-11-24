@@ -26,8 +26,16 @@ struct FramecheckApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let project = PostProject()
+    private var terminationSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // `kill` (used by scripts/run.sh to relaunch after a rebuild) quits normally, so the post is saved.
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        terminationSignal = source
+
         // `Framecheck a.jpg b.jpg` (or `open -a Framecheck --args …`) starts with those photos.
         let files = CommandLine.arguments.dropFirst()
             .filter { !$0.hasPrefix("-") && FileManager.default.fileExists(atPath: $0) }
@@ -38,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Photos dropped on the Dock icon or opened with "Open With → Framecheck".
     func application(_ application: NSApplication, open urls: [URL]) {
         project.importURLs(urls)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        project.saveNow()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -77,9 +89,20 @@ struct FramecheckCommands: Commands {
                 .disabled(project.selection == nil)
             Button("Remove Photo") { if let id = project.selection { project.remove([id]) } }
                 .disabled(project.selection == nil)
+            Button("Remove All Photos…") { confirmRemoveAll() }
+                .disabled(project.photos.isEmpty)
             Divider()
             Button("Show Preview Window") { openWindow(id: "preview") }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
         }
+    }
+
+    private func confirmRemoveAll() {
+        let alert = NSAlert()
+        alert.messageText = "Remove all \(project.photos.count) photos?"
+        alert.informativeText = "This starts a new post. Your original photos aren't touched."
+        alert.addButton(withTitle: "Remove All")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn { project.removeAll() }
     }
 }

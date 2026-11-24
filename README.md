@@ -12,6 +12,7 @@ A Mac app for planning Instagram posts. Drop in your photos, choose one of Insta
   - **Post**: the feed post with a header, carousel arrows, the `1/4` counter, dots, actions and caption. In 9:16 it shows a story screen instead.
   - **Profile Grid**: your profile with the post's cover cropped to the 3:4 grid thumbnail. You can also show every photo as a separate post.
   - A light/dark toggle, plus an editable username and caption.
+- **Saves itself**: photos, order, crops, ratio and caption are kept in `~/Library/Application Support/Framecheck` and come back when you reopen the app or update it. Imported photos are copied there, so moving or deleting the originals doesn't break the post. *Post → Remove All Photos…* starts a new post.
 - **Export** (⌘E): saves each photo cropped at Instagram's resolution (1080×1080, 1080×1350, 1080×1440, 1080×566 or 1080×1920) as numbered JPEGs in a new folder, ready to AirDrop to your phone.
 
 ## Build and run
@@ -22,6 +23,8 @@ Requires macOS 14+ and Swift 6 (Xcode 16 or later).
 ./scripts/build-app.sh      # builds build/Framecheck.app (universal)
 open build/Framecheck.app
 ```
+
+After changing the code, `./scripts/run.sh` rebuilds, quits the running app (which saves first) and reopens it with your post as you left it.
 
 To open with photos straight away:
 
